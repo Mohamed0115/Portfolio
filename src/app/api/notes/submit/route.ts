@@ -1,9 +1,23 @@
 // ═══════════════════════════════════════════
 // Notes Submission API Route
 // ═══════════════════════════════════════════
+//
+// Phase 1: Nodemailer over Gmail SMTP
+// - Email is OPTIONAL for the submitter
+// - Owner: HTML email with full note, CID-attached images, video links
+// - Submitter (if email given): short fixed confirmation (no user content)
+// - Honeypot, per-IP + per-email rate limiting, strict validation
+// - No silent failures
 
 import { lectures } from "@/data/lectures";
 import sanitizeHtml from "sanitize-html";
+import { sendOwnerNotification, sendSubmitterConfirmation } from "@/lib/email";
+import { checkRateLimit, checkEmailRateLimit } from "@/lib/rate-limit";
+import {
+  processContentForOwner,
+  buildOwnerHtml,
+  htmlToPlainText,
+} from "@/lib/email-content";
 
 // ─── Sanitization Config ─────────────────
 
@@ -31,16 +45,92 @@ const sanitizeConfig: sanitizeHtml.IOptions = {
   },
 };
 
+// ─── Strict Email Validation ─────────────
+
+function isValidEmail(email: string): boolean {
+  if (!email || email.length > 254) return false;
+
+  const re =
+    /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+  if (!re.test(email)) return false;
+
+  const domain = email.split("@")[1];
+  if (!domain) return false;
+
+  const tld = domain.split(".").pop();
+  if (!tld || tld.length < 2 || tld.length > 63) return false;
+
+  const local = email.split("@")[0];
+  if (local.length < 1 || local.length > 64) return false;
+
+  return true;
+}
+
+// ─── Submission ID generator ─────────────
+
+function generateSubmissionId(): string {
+  const ts = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `NOTE-${ts}-${rand}`;
+}
+
+// ─── Route Handler ───────────────────────
+
 export async function POST(request: Request) {
+  const startTime = Date.now();
+
   try {
+    // ─── 1. Rate limit (per-IP) ─────────────
+    const ip =
+      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+      request.headers.get("x-real-ip") ||
+      "unknown";
+    const maskedIp = ip.slice(0, 3) + "***";
+
+    console.log(`[notes/submit] ── New submission from IP: ${maskedIp}`);
+
+    const rateCheck = checkRateLimit(ip);
+    if (!rateCheck.allowed) {
+      const retryMin = Math.ceil((rateCheck.retryAfterSeconds || 900) / 60);
+      console.warn(
+        `[notes/submit] ✗ Rate limit exceeded for ${maskedIp} — retry in ${retryMin}m`
+      );
+      return Response.json(
+        {
+          success: false,
+          errors: [
+            `Too many submissions. Please try again in ${retryMin} minutes.`,
+          ],
+        },
+        { status: 429 }
+      );
+    }
+    console.log(
+      `[notes/submit] Rate OK — ${rateCheck.remaining} remaining for ${maskedIp}`
+    );
+
+    // ─── 2. Parse body ──────────────────────
     const body = await request.json();
+
+    // ─── 3. Honeypot check ──────────────────
+    if (body._honeypot) {
+      console.warn(`[notes/submit] ✗ Honeypot triggered from ${maskedIp}`);
+      // Return fake success so bots think it worked
+      return Response.json({
+        success: true,
+        submissionId: "NOTE-fake-0000",
+        timestamp: new Date().toISOString(),
+        message:
+          "Your note has been submitted successfully! It will be reviewed before publishing.",
+      });
+    }
 
     const {
       lectureId,
       heading,
       contentHtml,
-      authorName,
-      authorEmail,
+      authorName: rawAuthorName,
+      authorEmail: rawAuthorEmail,
       authorLinkedin,
       defaultAvatarIndex,
       contentLanguage,
@@ -48,139 +138,173 @@ export async function POST(request: Request) {
       translationHtml,
     } = body;
 
-    // ─── Validation ───────────────────────────
+    // ─── 4. Validation ──────────────────────
+    console.log(`[notes/submit] Validating — lecture: ${lectureId}`);
     const errors: string[] = [];
 
     if (!lectureId) errors.push("Lecture ID is required.");
-    if (!authorName || authorName.trim().length === 0)
-      errors.push("Author name is required.");
-    if (!authorEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authorEmail))
-      errors.push("A valid email address is required.");
-    if (!contentHtml || typeof contentHtml !== "string" || contentHtml.trim().length === 0)
+
+    // Name: required, but fall back to "Anonymous" if truly empty
+    const authorName =
+      typeof rawAuthorName === "string" && rawAuthorName.trim().length > 0
+        ? rawAuthorName.trim()
+        : "Anonymous";
+    if (typeof rawAuthorName === "string" && rawAuthorName.length > 100)
+      errors.push("Author name is too long.");
+
+    // Email: OPTIONAL — validate only if provided
+    const authorEmail =
+      typeof rawAuthorEmail === "string" && rawAuthorEmail.trim().length > 0
+        ? rawAuthorEmail.trim()
+        : null;
+    if (authorEmail && !isValidEmail(authorEmail))
+      errors.push("The email address provided is not valid.");
+
+    if (
+      !contentHtml ||
+      typeof contentHtml !== "string" ||
+      contentHtml.trim().length === 0
+    )
       errors.push("Note content is required.");
+    if (typeof contentHtml === "string" && contentHtml.length > 500_000)
+      errors.push("Note content is too large.");
     if (!contentLanguage || !["en", "ar"].includes(contentLanguage))
       errors.push("Content language must be 'en' or 'ar'.");
 
     if (errors.length > 0) {
+      console.warn(`[notes/submit] ✗ Validation failed: ${errors.join("; ")}`);
       return Response.json({ success: false, errors }, { status: 400 });
     }
+    console.log(`[notes/submit] ✓ Validation passed`);
 
-    // ─── Sanitize HTML ───────────────────────
+    // ─── 5. Sanitize HTML ───────────────────
     const sanitizedContent = sanitizeHtml(contentHtml, sanitizeConfig);
     const sanitizedTranslation = translationHtml
       ? sanitizeHtml(translationHtml, sanitizeConfig)
       : null;
+    console.log(
+      `[notes/submit] ✓ Sanitized — content: ${sanitizedContent.length} chars`
+    );
 
-    // ─── Find lecture title ───────────────────
+    // ─── 6. Generate IDs ────────────────────
+    const submissionId = generateSubmissionId();
+    const timestamp = new Date().toISOString();
+    console.log(`[notes/submit] ✓ Generated ID: ${submissionId}`);
+
+    // ─── 7. Find lecture title ──────────────
     const lecture = lectures.find((l) => l.id === lectureId);
     const lectureTitle = lecture?.title || lectureId;
 
-    // ─── Build content preview ────────────────
-    const contentPreview = sanitizeHtml(contentHtml, {
-      allowedTags: [],
-      allowedAttributes: {},
-    }).slice(0, 300);
+    // ─── 8. Process content for owner email ─
+    const ownerContent = processContentForOwner(sanitizedContent);
+    const ownerTranslation = sanitizedTranslation
+      ? processContentForOwner(sanitizedTranslation)
+      : null;
 
-    // ─── Format owner email ───────────────────
-    const ownerMessage = `
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📝 NEW NOTE SUBMISSION
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    const allAttachments = [
+      ...ownerContent.attachments,
+      ...(ownerTranslation?.attachments || []),
+    ];
+    console.log(
+      `[notes/submit] ✓ Processed for owner — ${allAttachments.length} image attachment(s)`
+    );
 
-📖 Lecture: ${lectureTitle}
-📋 Note Heading: ${heading || "(No heading provided — please add one)"}
+    // Build owner HTML email
+    const ownerHtml = buildOwnerHtml({
+      lectureTitle,
+      submissionId,
+      timestamp,
+      heading: heading || null,
+      authorName,
+      authorEmail,
+      authorLinkedin: authorLinkedin || null,
+      defaultAvatarIndex,
+      contentLanguage,
+      translationNote,
+      contentHtml: ownerContent.processedHtml,
+      translationHtml: ownerTranslation?.processedHtml || null,
+    });
+    const ownerPlainText = htmlToPlainText(ownerHtml);
 
-👤 Author: ${authorName}
-📧 Email: ${authorEmail}
-${authorLinkedin ? `🔗 LinkedIn: ${authorLinkedin}` : ""}
-🎨 Avatar: Default #${defaultAvatarIndex}
-
-🌍 Language: ${contentLanguage === "en" ? "English" : "Arabic"}
-🔄 Translation: ${
-      translationNote === "owner-will-translate"
-        ? "⚠️ Owner will add translation"
-        : translationNote === "self-translated"
-        ? "✅ Author provided both languages"
-        : "Single language only"
+    // ─── 9. Send owner email (MUST succeed) ─
+    console.log(`[notes/submit] Sending owner notification...`);
+    try {
+      const ownerMsgId = await sendOwnerNotification({
+        subject: `📝 New Note Submission — ${lectureTitle}`,
+        text: ownerPlainText,
+        html: ownerHtml,
+        attachments: allAttachments,
+      });
+      console.log(
+        `[notes/submit] ✓ Owner email sent — messageId: ${ownerMsgId}`
+      );
+    } catch (err) {
+      console.error(`[notes/submit] ✗ Owner email FAILED:`, err);
+      return Response.json(
+        {
+          success: false,
+          errors: [
+            "Could not send the notification email. Your note was NOT recorded. Please try again later.",
+          ],
+        },
+        { status: 502 }
+      );
     }
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📄 CONTENT PREVIEW
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-${contentPreview}${contentPreview.length >= 300 ? "..." : ""}
+    // ─── 10. Send confirmation (only if email provided) ─
+    let confirmationSent = false;
+    if (authorEmail) {
+      const ownerEmail = process.env.OWNER_EMAIL || "the site owner";
 
-${
-  sanitizedTranslation
-    ? `
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-🔄 TRANSLATION PROVIDED
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-${sanitizeHtml(translationHtml, {
-        allowedTags: [],
-        allowedAttributes: {},
-      }).slice(0, 200)}...
-`
-    : ""
-}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚡ ACTION REQUIRED
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Please review and approve this note in the notes data file.
-
-Sanitized HTML content is ready to be added to src/data/notes.ts.
-${heading ? "" : "⚠️ No heading provided — please add one before approving."}
-${
-  translationNote === "owner-will-translate"
-    ? "⚠️ Translation needed — author requested you to translate."
-    : ""
-}
-
-📧 Please send confirmation to: ${authorEmail}
-    `.trim();
-
-    // ─── Send email to owner via Web3Forms ────
-    const web3FormsKey = process.env.NEXT_PUBLIC_WEB3FORMS_KEY;
-
-    let emailSent = false;
-    let emailWarning = "";
-
-    if (web3FormsKey) {
-      try {
-        const response = await fetch("https://api.web3forms.com/submit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            access_key: web3FormsKey,
-            subject: `📝 New Note Submission — ${lectureTitle}`,
-            from_name: "Portfolio Notes System",
-            message: ownerMessage,
-          }),
-        });
-
-        const result = await response.json();
-        emailSent = result.success === true;
-
-        if (!emailSent) {
-          emailWarning =
-            "Email notification could not be sent, but your note was recorded.";
+      // Per-email rate limit (max 2 per address per hour)
+      const emailRateCheck = checkEmailRateLimit(authorEmail);
+      if (!emailRateCheck.allowed) {
+        console.warn(
+          `[notes/submit] ⚠ Email rate limit reached for submitter — skipping confirmation`
+        );
+      } else {
+        console.log(
+          `[notes/submit] Sending short confirmation to submitter...`
+        );
+        try {
+          const confirmMsgId = await sendSubmitterConfirmation({
+            to: authorEmail,
+            lectureTitle,
+            submissionId,
+            timestamp,
+            ownerEmail,
+          });
+          confirmationSent = true;
+          console.log(
+            `[notes/submit] ✓ Confirmation sent — messageId: ${confirmMsgId}`
+          );
+        } catch (err) {
+          console.error(
+            `[notes/submit] ⚠ Confirmation to submitter FAILED (non-blocking):`,
+            err
+          );
         }
-      } catch {
-        emailWarning =
-          "Email service temporarily unavailable. Your note was still recorded.";
       }
     } else {
-      emailWarning = "Email service not configured.";
+      console.log(
+        `[notes/submit] ℹ No email provided — skipping confirmation`
+      );
     }
+
+    // ─── 11. Done ───────────────────────────
+    const elapsed = Date.now() - startTime;
+    console.log(`[notes/submit] ✓ Complete in ${elapsed}ms`);
 
     return Response.json({
       success: true,
+      submissionId,
+      timestamp,
+      confirmationSent,
       message:
         "Your note has been submitted successfully! It will be reviewed before publishing.",
-      emailSent,
-      ...(emailWarning ? { warning: emailWarning } : {}),
     });
-  } catch {
+  } catch (err) {
+    console.error(`[notes/submit] ✗ Unexpected error:`, err);
     return Response.json(
       { success: false, errors: ["An unexpected error occurred."] },
       { status: 500 }
