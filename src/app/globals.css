@@ -548,3 +548,383 @@ body {
   border-bottom: 1px solid rgba(15, 23, 42, 0.06);
   color: #334155;
 }
+
+
+/* ═══════════════════════════════════════════
+   NOTES SYSTEM — Bidi Text & Rich Content
+   ═══════════════════════════════════════════ */
+
+/* Quora-style bidi text handling: 
+   When Arabic text contains English technical terms,
+   they flow naturally within the RTL context */
+.note-bidi-text {
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+/* Ensure English words within Arabic context maintain readability */
+[dir="rtl"] .note-bidi-text {
+  font-feature-settings: "calt" 1;
+  word-spacing: 0.05em;
+}
+
+/* Note content flow — images/videos are inline like Quora, not grouped at bottom */
+.note-content-flow figure {
+  max-width: 100%;
+}
+
+.note-content-flow figure img {
+  transition: opacity 0.2s;
+}
+
+.note-content-flow figure:hover img {
+  opacity: 0.95;
+}
+
+/* Smooth language switch animation container */
+.note-lang-switch {
+  position: relative;
+  overflow: hidden;
+}
+
+/* ═══════════════════════════════════════════
+   TIPTAP EDITOR STYLES
+   ═══════════════════════════════════════════ */
+
+/* Editor area */
+.tiptap {
+  min-height: 150px;
+  padding: 1rem;
+  outline: none;
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  line-height: 1.7;
+}
+
+/* Bidi support — each block picks its own direction */
+.tiptap p,
+.tiptap h2,
+.tiptap h3,
+.tiptap li,
+.tiptap blockquote > p {
+  unicode-bidi: plaintext;
+}
+
+/* Placeholder */
+.tiptap p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--text-muted);
+  pointer-events: none;
+  height: 0;
+}
+
+/* Images in editor */
+.tiptap img {
+  max-width: 100%;
+  border-radius: 0.75rem;
+  margin: 1rem 0;
+  border: 1px solid var(--border-color);
+}
+
+/* Video embeds in editor */
+.tiptap .note-video-embed {
+  position: relative;
+  width: 100%;
+  padding-bottom: 56.25%;
+  margin: 1rem 0;
+  border-radius: 0.75rem;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+}
+.tiptap .note-video-embed iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+}
+
+/* Headings */
+.tiptap h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 1.25rem 0 0.5rem;
+  font-family: var(--font-poppins), sans-serif;
+}
+.tiptap h3 {
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 1rem 0 0.375rem;
+  font-family: var(--font-poppins), sans-serif;
+}
+
+/* Lists */
+.tiptap ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+.tiptap ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+.tiptap li {
+  margin-bottom: 0.25rem;
+  color: var(--text-secondary);
+}
+
+/* Blockquote */
+.tiptap blockquote {
+  border-left: 3px solid var(--accent-primary);
+  padding-left: 1rem;
+  margin: 0.75rem 0;
+  color: var(--text-secondary);
+  font-style: italic;
+}
+[dir="rtl"] .tiptap blockquote {
+  border-left: none;
+  border-right: 3px solid var(--accent-primary);
+  padding-left: 0;
+  padding-right: 1rem;
+}
+
+/* Code */
+.tiptap code {
+  background: var(--accent-subtle);
+  color: var(--accent-primary);
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.25rem;
+  font-size: 0.875em;
+  font-family: 'Fira Code', 'Cascadia Code', monospace;
+}
+.tiptap pre {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+  margin: 0.75rem 0;
+  overflow-x: auto;
+}
+.tiptap pre code {
+  background: none;
+  color: var(--text-primary);
+  padding: 0;
+}
+
+/* Links */
+.tiptap a {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Paragraphs */
+.tiptap p {
+  margin-bottom: 0.75rem;
+  color: var(--text-secondary);
+}
+.tiptap p:last-child {
+  margin-bottom: 0;
+}
+
+/* ═══════════════════════════════════════════
+   NOTE RENDERED CONTENT (read-only view)
+   ═══════════════════════════════════════════ */
+
+.note-rendered-content p,
+.note-rendered-content h2,
+.note-rendered-content h3,
+.note-rendered-content li,
+.note-rendered-content blockquote > p {
+  unicode-bidi: plaintext;
+}
+
+.note-rendered-content p {
+  color: var(--text-secondary);
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  margin-bottom: 0.75rem;
+}
+.note-rendered-content p:last-child {
+  margin-bottom: 0;
+}
+
+.note-rendered-content h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 1.25rem 0 0.5rem;
+  font-family: var(--font-poppins), sans-serif;
+}
+.note-rendered-content h3 {
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 1rem 0 0.375rem;
+  font-family: var(--font-poppins), sans-serif;
+}
+
+.note-rendered-content img {
+  max-width: 100%;
+  border-radius: 0.75rem;
+  margin: 1rem 0;
+  border: 1px solid var(--border-color);
+}
+
+.note-rendered-content .note-video-embed {
+  position: relative;
+  width: 100%;
+  padding-bottom: 56.25%;
+  margin: 1rem 0;
+  border-radius: 0.75rem;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+}
+.note-rendered-content .note-video-embed iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+}
+
+.note-rendered-content ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+.note-rendered-content ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+.note-rendered-content li {
+  margin-bottom: 0.25rem;
+  color: var(--text-secondary);
+}
+
+.note-rendered-content blockquote {
+  border-left: 3px solid var(--accent-primary);
+  padding-left: 1rem;
+  margin: 0.75rem 0;
+  color: var(--text-secondary);
+  font-style: italic;
+}
+[dir="rtl"] .note-rendered-content blockquote {
+  border-left: none;
+  border-right: 3px solid var(--accent-primary);
+  padding-left: 0;
+  padding-right: 1rem;
+}
+
+.note-rendered-content code {
+  background: var(--accent-subtle);
+  color: var(--accent-primary);
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.25rem;
+  font-size: 0.875em;
+  font-family: 'Fira Code', 'Cascadia Code', monospace;
+}
+.note-rendered-content pre {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+  margin: 0.75rem 0;
+  overflow-x: auto;
+}
+.note-rendered-content pre code {
+  background: none;
+  color: var(--text-primary);
+  padding: 0;
+}
+
+.note-rendered-content a {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.note-rendered-content strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.note-rendered-content em {
+  font-style: italic;
+}
+
+/* ═══════════════════════════════════════════
+   PLAYLIST SHAPE PARTS — Interactivity
+   ═══════════════════════════════════════════ */
+
+/* ---- Specimen shape (tensile test) ---- */
+
+.specimen-fill {
+  transition: fill 0.15s ease, opacity 0.15s ease;
+}
+.specimen-label {
+  fill: rgba(255, 255, 255, 0.85);
+  transition: fill 0.15s ease;
+}
+
+.specimen-part:hover .specimen-fill,
+.specimen-part:focus-visible .specimen-fill {
+  fill: var(--accent-primary) !important;
+  filter: brightness(1.15);
+}
+.specimen-part:hover .specimen-label,
+.specimen-part:focus-visible .specimen-label {
+  fill: #ffffff;
+}
+.specimen-part:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* ---- Chain shape (node graph) ---- */
+
+.chain-circle {
+  fill: var(--bg-card);
+  stroke: var(--border-color);
+  transition: fill 0.15s ease, stroke 0.15s ease;
+}
+.chain-num {
+  fill: var(--text-muted);
+  transition: fill 0.15s ease;
+}
+.chain-label {
+  fill: var(--text-secondary);
+  transition: fill 0.15s ease;
+}
+.chain-duration {
+  fill: var(--text-muted);
+  transition: fill 0.15s ease;
+}
+
+.chain-part:hover .chain-circle,
+.chain-part:focus-visible .chain-circle {
+  fill: var(--accent-primary);
+  stroke: var(--accent-primary);
+}
+.chain-part:hover .chain-num,
+.chain-part:focus-visible .chain-num {
+  fill: #ffffff;
+}
+.chain-part:hover .chain-label,
+.chain-part:focus-visible .chain-label {
+  fill: var(--text-primary);
+}
+.chain-part:hover .chain-duration,
+.chain-part:focus-visible .chain-duration {
+  fill: var(--accent-primary);
+}
+.chain-part:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
