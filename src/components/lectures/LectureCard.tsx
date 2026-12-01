@@ -4,21 +4,23 @@ import { motion } from "framer-motion";
 import { Play, StickyNote } from "lucide-react";
 import Link from "next/link";
 import type { Lecture } from "@/data/lectures";
-import { getLectureHasNotes, getNotesForLecture } from "@/data/notes";
+import { getNotesForLecture } from "@/data/notes";
 
 interface LectureCardProps {
   lecture: Lecture;
   index: number;
   onPlay: (lecture: Lecture) => void;
+  extraNoteCount?: number;
 }
 
 export default function LectureCard({
   lecture,
   index,
   onPlay,
+  extraNoteCount = 0,
 }: LectureCardProps) {
-  const hasNotes = getLectureHasNotes(lecture.id);
-  const noteCount = getNotesForLecture(lecture.id).length;
+  const noteCount = getNotesForLecture(lecture.id).length + extraNoteCount;
+  const hasNotes = noteCount > 0;
 
   return (
     <motion.div

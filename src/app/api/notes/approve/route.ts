@@ -3,10 +3,18 @@
 // ═══════════════════════════════════════════
 
 import { verifyApprovalToken } from "@/lib/approval";
-import { getNote, updateNoteStatus } from "@/lib/notes-store";
+import { getNote, updateNoteStatus, updateNoteContent } from "@/lib/notes-store";
 import { deleteBlobUrls } from "@/lib/blob-helpers";
 import { revalidatePath } from "next/cache";
 import { sendApprovalNotification } from "@/lib/email";
+
+function escapeAttr(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 // ─── HTML page renderer ─────────────────
 
@@ -57,11 +65,31 @@ export async function GET(request: Request) {
       ? `<p style="color:#e67e22;font-size:13px;margin-top:8px;">Note is already <strong>${note.status}</strong>. Submitting will update it.</p>`
       : "";
 
+  const headingInput =
+    result.action === "approve"
+      ? `<div style="text-align:left;margin:16px 0 4px;">
+           <label for="heading" style="display:block;font-size:12px;color:#555;margin-bottom:6px;font-weight:600;">
+             Heading (optional)
+           </label>
+           <input
+             id="heading"
+             name="heading"
+             type="text"
+             dir="auto"
+             maxlength="200"
+             value="${escapeAttr(note.heading || "")}"
+             placeholder="Add or edit note heading..."
+             style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;color:#1e293b;"
+           />
+         </div>`
+      : "";
+
   return new Response(
     renderPage(
       `${actionLabel} Note`,
-      `Note <code>${note.id}</code> by "${note.authorName}" for lecture "${note.lectureId}".`,
+      `Note <code>${note.id}</code> by "${escapeAttr(note.authorName)}" for lecture "${escapeAttr(note.lectureId)}".`,
       `<form method="POST" action="/api/notes/approve?token=${encodeURIComponent(token)}">
+         ${headingInput}
          <button type="submit" style="background:${color};color:white;padding:14px 36px;border:none;border-radius:8px;font-size:16px;cursor:pointer;margin-top:16px;font-weight:600;">
            ${actionLabel} Note
          </button>
@@ -103,17 +131,40 @@ export async function POST(request: Request) {
 
   const newStatus = result.action === "approve" ? "approved" : "rejected";
 
-  // Idempotent — still update status even if already set
-  await updateNoteStatus(note.id, newStatus);
-  console.log(`[approve] Note ${note.id} → ${newStatus}`);
+  // Optional heading supplied from the approve confirmation form
+  if (newStatus === "approved") {
+    try {
+      const contentType = request.headers.get("content-type") || "";
+      if (
+        contentType.includes("application/x-www-form-urlencoded") ||
+        contentType.includes("multipart/form-data")
+      ) {
+        const formData = await request.formData();
+        const rawHeading = formData.get("heading");
+        if (typeof rawHeading === "string") {
+          const trimmedHeading = rawHeading.trim().slice(0, 200);
+          if (trimmedHeading !== note.heading) {
+            await updateNoteContent(note.id, { heading: trimmedHeading });
+          }
+        }
+      }
+    } catch {
+      // Ignore missing/empty form body
+    }
+  }
+
+  // Idempotent — atomic status + approved-count update
+  const previousStatus = await updateNoteStatus(note.id, newStatus);
+  console.log(`[approve] Note ${note.id}: ${previousStatus} → ${newStatus}`);
 
   if (newStatus === "rejected" && note.imageUrls.length > 0) {
     await deleteBlobUrls(note.imageUrls);
     console.log(`[approve] Deleted ${note.imageUrls.length} blob(s)`);
   }
 
-  if (newStatus === "approved") {
+  if (newStatus === "approved" || previousStatus === "approved") {
     revalidatePath(`/lectures/${note.lectureId}/notes`);
+    revalidatePath("/lectures");
   }
 
   // Notify author

@@ -26,6 +26,13 @@ const uploadLimiter = new Ratelimit({
   prefix: "rl:upload",
 });
 
+// Per-IP: 5 admin login attempts per 15 minutes
+const adminLoginLimiter = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(5, "15 m"),
+  prefix: "rl:admin-login",
+});
+
 export async function checkRateLimit(
   ip: string
 ): Promise<{
@@ -59,6 +66,18 @@ export async function checkUploadRateLimit(
   ip: string
 ): Promise<{ allowed: boolean; retryAfterSeconds?: number }> {
   const r = await uploadLimiter.limit(ip);
+  return {
+    allowed: r.success,
+    retryAfterSeconds: r.success
+      ? undefined
+      : Math.ceil((r.reset - Date.now()) / 1000),
+  };
+}
+
+export async function checkAdminLoginRateLimit(
+  ip: string
+): Promise<{ allowed: boolean; retryAfterSeconds?: number }> {
+  const r = await adminLoginLimiter.limit(ip);
   return {
     allowed: r.success,
     retryAfterSeconds: r.success

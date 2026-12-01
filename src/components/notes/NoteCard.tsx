@@ -22,8 +22,14 @@ export default function NoteCard({ note, index }: NoteCardProps) {
   const hasArabic = note.contentAr !== null && note.contentAr.length > 0;
   const currentContent =
     lang === "ar" && hasArabic ? note.contentAr! : note.contentEn;
-  const showTranslationPending =
-    note.translationNote === "owner-will-translate" && !hasArabic;
+  const activeHeading =
+    lang === "ar"
+      ? note.headingAr?.trim() || note.heading
+      : note.heading;
+  const showArabicPending =
+    note.translationNote === "owner-will-translate" && hasEnglish && !hasArabic;
+  const showEnglishPending =
+    note.translationNote === "owner-will-translate" && hasArabic && !hasEnglish;
 
   return (
     <motion.article
@@ -38,12 +44,13 @@ export default function NoteCard({ note, index }: NoteCardProps) {
         <div className="px-6 pt-5 pb-4 border-b border-border">
           <div className="flex items-start justify-between gap-4">
             <div className="flex-1 min-w-0">
-              {note.heading && (
+              {activeHeading && (
                 <h2
                   id={`heading-${note.id}`}
+                  dir="auto"
                   className="text-lg font-semibold text-text-primary font-[family-name:var(--font-poppins)] mb-3"
                 >
-                  {note.heading}
+                  {activeHeading}
                 </h2>
               )}
               <NoteAuthorBadge
@@ -87,10 +94,16 @@ export default function NoteCard({ note, index }: NoteCardProps) {
           </AnimatePresence>
 
           {/* Translation pending notice */}
-          {showTranslationPending && lang === "en" && (
+          {showArabicPending && lang === "en" && (
             <div className="mt-4 flex items-center gap-2 px-3 py-2 rounded-lg bg-accent-subtle text-accent text-xs">
               <AlertCircle size={14} />
               <span>Arabic translation will be added soon.</span>
+            </div>
+          )}
+          {showEnglishPending && lang === "ar" && (
+            <div className="mt-4 flex items-center gap-2 px-3 py-2 rounded-lg bg-accent-subtle text-accent text-xs">
+              <AlertCircle size={14} />
+              <span>English translation will be added soon.</span>
             </div>
           )}
         </div>

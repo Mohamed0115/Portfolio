@@ -11,12 +11,14 @@ interface PlaylistModalProps {
   playlist: Playlist | null;
   startIndex?: number;
   onClose: () => void;
+  redisCounts?: Record<string, number>;
 }
 
 export default function PlaylistModal({
   playlist,
   startIndex = 0,
   onClose,
+  redisCounts = {},
 }: PlaylistModalProps) {
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -80,8 +82,9 @@ export default function PlaylistModal({
               <div ref={bodyRef} className="overflow-y-auto flex-1 py-1">
                 {playlist.videos.map((video, i) => {
                   const isSelected = i === startIndex;
-                  const notes = getNotesForLecture(video.id);
-                  const noteCount = notes.length;
+                  const noteCount =
+                    getNotesForLecture(video.id).length +
+                    (redisCounts[video.id] ?? 0);
                   const hasNotes = noteCount > 0;
 
                   return (

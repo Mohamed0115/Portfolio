@@ -1,12 +1,14 @@
 "use client";
 
 import { useEditor, EditorContent } from "@tiptap/react";
+import type { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import Image from "@tiptap/extension-image";
 import Placeholder from "@tiptap/extension-placeholder";
-import Link from "@tiptap/extension-link";
+import { TextSelection } from "@tiptap/pm/state";
+import type { EditorView } from "@tiptap/pm/view";
 import { VideoEmbed, getVideoEmbedUrl } from "@/lib/tiptap-video-embed";
-import { useRef, useState, useCallback, useEffect } from "react";
+import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { upload } from "@vercel/blob/client";
 import {
   Bold,
@@ -36,7 +38,7 @@ interface NoteEditorProps {
   onChange: (html: string) => void;
   onUploadStateChange?: (count: number) => void;
   placeholder?: string;
-  dir?: "ltr" | "rtl";
+  dir?: "ltr" | "rtl" | "auto";
 }
 
 interface PendingUpload {
@@ -45,6 +47,52 @@ interface PendingUpload {
   file: File;
   status: "uploading" | "failed";
   error?: string;
+}
+
+// ─── ProseMirror Helpers ───────────────────
+
+/**
+ * Insert an image node + trailing paragraph and place a TextSelection caret
+ * inside the paragraph after the image so typing never overwrites or gets
+ * stuck on a NodeSelection over the non-editable <img> atom.
+ */
+function insertImageWithCaretAfter(view: EditorView, pos: number, src: string) {
+  const { schema } = view.state;
+  const imageNode = schema.nodes.image.create({ src });
+  const paragraphNode = schema.nodes.paragraph.create();
+  const safePos = Math.min(Math.max(0, pos), view.state.doc.content.size);
+  const tr = view.state.tr.insert(safePos, [imageNode, paragraphNode]);
+  const afterImagePos = Math.min(
+    safePos + imageNode.nodeSize + 1,
+    tr.doc.content.size
+  );
+  tr.setSelection(TextSelection.near(tr.doc.resolve(afterImagePos)));
+  view.dispatch(tr);
+  view.focus();
+}
+
+/**
+ * Swap a local blob: preview URL for the uploaded Vercel Blob URL in place
+ * without moving the caret, stealing focus, or polluting undo history.
+ */
+function replacePreviewSrcInPlace(
+  view: EditorView,
+  previewUrl: string,
+  blobUrl: string
+) {
+  const { doc, tr } = view.state;
+  doc.descendants((node, pos) => {
+    if (node.type.name === "image" && node.attrs.src === previewUrl) {
+      tr.setNodeMarkup(pos, undefined, {
+        ...node.attrs,
+        src: blobUrl,
+      });
+    }
+  });
+  if (tr.docChanged) {
+    tr.setMeta("addToHistory", false);
+    view.dispatch(tr);
+  }
 }
 
 // ─── Toolbar Button ────────────────────────
@@ -91,6 +139,7 @@ export default function NoteEditor({
   dir = "ltr",
 }: NoteEditorProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const editorRef = useRef<Editor | null>(null);
   const [pendingUploads, setPendingUploads] = useState<
     Map<string, PendingUpload>
   >(new Map());
@@ -181,10 +230,21 @@ export default function NoteEditor({
     []
   );
 
-  const editor = useEditor({
-    extensions: [
+  // Memoize extensions and editorProps so upload state changes and typing
+  // never trigger TipTap's editor.setOptions() / view.updateState() on re-render.
+  const extensions = useMemo(
+    () => [
       StarterKit.configure({
-        heading: { levels: [2, 3] },
+        paragraph: { HTMLAttributes: { dir: "auto" } },
+        heading: { levels: [2, 3], HTMLAttributes: { dir: "auto" } },
+        listItem: { HTMLAttributes: { dir: "auto" } },
+        blockquote: { HTMLAttributes: { dir: "auto" } },
+        link: {
+          openOnClick: false,
+          HTMLAttributes: {
+            class: "text-accent underline underline-offset-2",
+          },
+        },
       }),
       Image.configure({
         allowBase64: false,
@@ -194,20 +254,17 @@ export default function NoteEditor({
       Placeholder.configure({
         placeholder,
       }),
-      Link.configure({
-        openOnClick: false,
-        HTMLAttributes: {
-          class: "text-accent underline underline-offset-2",
-        },
-      }),
     ],
-    content,
-    editorProps: {
+    [placeholder]
+  );
+
+  const editorProps = useMemo(
+    () => ({
       attributes: {
         class: "tiptap",
         dir,
       },
-      handlePaste: (view, event) => {
+      handlePaste: (view: EditorView, event: ClipboardEvent) => {
         // 1. Handle image paste from clipboard
         const items = event.clipboardData?.items;
         if (items) {
@@ -221,27 +278,17 @@ export default function NoteEditor({
               startUpload(
                 file,
                 (previewUrl, blobUrl) => {
-                  // Swap preview → blob in editor HTML
-                  const { state } = view;
-                  const { doc, tr } = state;
-                  doc.descendants((node, pos) => {
-                    if (
-                      node.type.name === "image" &&
-                      node.attrs.src === previewUrl
-                    ) {
-                      tr.setNodeMarkup(pos, undefined, {
-                        ...node.attrs,
-                        src: blobUrl,
-                      });
-                    }
-                  });
-                  view.dispatch(tr);
+                  const currentEditor = editorRef.current;
+                  if (currentEditor && !currentEditor.isDestroyed) {
+                    replacePreviewSrcInPlace(
+                      currentEditor.view,
+                      previewUrl,
+                      blobUrl
+                    );
+                  }
                 },
                 (previewUrl) => {
-                  const node = view.state.schema.nodes.image.create({
-                    src: previewUrl,
-                  });
-                  view.dispatch(view.state.tr.insert(insertPos, node));
+                  insertImageWithCaretAfter(view, insertPos, previewUrl);
                 }
               );
               return true;
@@ -253,13 +300,13 @@ export default function NoteEditor({
         const text = event.clipboardData?.getData("text/plain")?.trim();
         if (text && getVideoEmbedUrl(text)) {
           event.preventDefault();
-          editor?.commands.setVideoEmbed({ src: text });
+          editorRef.current?.commands.setVideoEmbed({ src: text });
           return true;
         }
 
         return false;
       },
-      handleDrop: (view, event) => {
+      handleDrop: (view: EditorView, event: DragEvent) => {
         const files = event.dataTransfer?.files;
         if (!files || files.length === 0) return false;
 
@@ -276,36 +323,39 @@ export default function NoteEditor({
         startUpload(
           file,
           (previewUrl, blobUrl) => {
-            const { state } = view;
-            const { doc, tr } = state;
-            doc.descendants((node, pos) => {
-              if (
-                node.type.name === "image" &&
-                node.attrs.src === previewUrl
-              ) {
-                tr.setNodeMarkup(pos, undefined, {
-                  ...node.attrs,
-                  src: blobUrl,
-                });
-              }
-            });
-            view.dispatch(tr);
+            const currentEditor = editorRef.current;
+            if (currentEditor && !currentEditor.isDestroyed) {
+              replacePreviewSrcInPlace(
+                currentEditor.view,
+                previewUrl,
+                blobUrl
+              );
+            }
           },
           (previewUrl) => {
-            const node = view.state.schema.nodes.image.create({
-              src: previewUrl,
-            });
-            view.dispatch(view.state.tr.insert(dropPos, node));
+            insertImageWithCaretAfter(view, dropPos, previewUrl);
           }
         );
 
         return true;
       },
-    },
+    }),
+    [dir, startUpload]
+  );
+
+  const editor = useEditor({
+    immediatelyRender: false,
+    extensions,
+    content,
+    editorProps,
     onUpdate: ({ editor: e }) => {
       onChange(e.getHTML());
     },
   });
+
+  useEffect(() => {
+    editorRef.current = editor;
+  }, [editor]);
 
   // ─── Retry a failed upload ─────────────
 
@@ -328,21 +378,8 @@ export default function NoteEditor({
       })
         .then((blob) => {
           // Swap preview → blob URL in editor
-          if (editor) {
-            const { state } = editor.view;
-            const { doc, tr } = state;
-            doc.descendants((node, pos) => {
-              if (
-                node.type.name === "image" &&
-                node.attrs.src === entry.previewUrl
-              ) {
-                tr.setNodeMarkup(pos, undefined, {
-                  ...node.attrs,
-                  src: blob.url,
-                });
-              }
-            });
-            editor.view.dispatch(tr);
+          if (editor && !editor.isDestroyed) {
+            replacePreviewSrcInPlace(editor.view, entry.previewUrl, blob.url);
           }
           setPendingUploads((prev) => {
             const next = new Map(prev);
@@ -411,27 +448,16 @@ export default function NoteEditor({
       const file = e.target.files?.[0];
       if (!file || !editor) return;
 
+      const insertPos = editor.state.selection.to;
       startUpload(
         file,
         (previewUrl, blobUrl) => {
-          // Swap preview → blob URL
-          const { state } = editor.view;
-          const { doc, tr } = state;
-          doc.descendants((node, pos) => {
-            if (
-              node.type.name === "image" &&
-              node.attrs.src === previewUrl
-            ) {
-              tr.setNodeMarkup(pos, undefined, {
-                ...node.attrs,
-                src: blobUrl,
-              });
-            }
-          });
-          editor.view.dispatch(tr);
+          if (!editor.isDestroyed) {
+            replacePreviewSrcInPlace(editor.view, previewUrl, blobUrl);
+          }
         },
         (previewUrl) => {
-          editor.chain().focus().setImage({ src: previewUrl }).run();
+          insertImageWithCaretAfter(editor.view, insertPos, previewUrl);
         }
       );
 
@@ -611,16 +637,6 @@ export default function NoteEditor({
         onChange={onFileChange}
         className="hidden"
       />
-
-      {/* CSS for dimming images that are still uploading (blob: URLs) */}
-      <style jsx global>{`
-        .tiptap img[src^="blob:"] {
-          opacity: 0.5;
-          outline: 2px dashed var(--accent-primary, #3b82f6);
-          outline-offset: 2px;
-          transition: opacity 0.3s;
-        }
-      `}</style>
     </div>
   );
 }

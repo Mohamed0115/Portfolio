@@ -16,13 +16,11 @@ export default function NotesToc({ notes }: NotesTocProps) {
   const isClickScrolling = useRef(false);
   const scrollLockTimer = useRef<NodeJS.Timeout | null>(null);
 
-  const items = notes
-    .filter((n) => n.heading)
-    .map((n) => ({
-      id: `note-${n.id}`,
-      headingId: `heading-${n.id}`,
-      text: n.heading,
-    }));
+  const items = notes.map((n) => ({
+    id: `note-${n.id}`,
+    headingId: `heading-${n.id}`,
+    text: n.heading?.trim() || `Note by ${n.authorName || "Anonymous"}`,
+  }));
 
   useEffect(() => {
     if (items.length === 0) return;

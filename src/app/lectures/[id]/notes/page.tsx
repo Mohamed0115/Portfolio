@@ -13,7 +13,8 @@ function storedToNote(s: StoredNote): Note {
   return {
     id: s.id,
     lectureId: s.lectureId,
-    heading: s.heading,
+    heading: isEnglish ? s.heading : (s.translationHeading?.trim() || s.heading),
+    headingAr: isEnglish ? (s.translationHeading ?? null) : (s.heading || null),
     contentEn: isEnglish ? s.contentHtml : (s.translationHtml ?? ""),
     contentAr: isEnglish ? (s.translationHtml ?? null) : s.contentHtml,
     authorName: s.authorName,

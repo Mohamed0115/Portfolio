@@ -626,6 +626,12 @@ body {
   margin: 1rem 0;
   border: 1px solid var(--border-color);
 }
+.tiptap img[src^="blob:"] {
+  opacity: 0.5;
+  outline: 2px dashed var(--accent-primary, #3b82f6);
+  outline-offset: 2px;
+  transition: opacity 0.3s;
+}
 
 /* Video embeds in editor */
 .tiptap .note-video-embed {

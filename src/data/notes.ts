@@ -14,6 +14,8 @@ export interface Note {
   id: string;
   lectureId: string;
   heading: string;
+  /** Optional Arabic heading (used when switching to Arabic on bilingual notes) */
+  headingAr?: string | null;
   /** HTML string — rich content (English version) */
   contentEn: string;
   /** HTML string — rich content (Arabic version), null if not yet translated */

@@ -9,7 +9,7 @@
 // - Honeypot, Redis rate limiting, strict validation
 
 import { lectures } from "@/data/lectures";
-import sanitizeHtml from "sanitize-html";
+import { sanitizeNoteHtml } from "@/lib/note-sanitize";
 import { sendOwnerNotification, sendSubmitterConfirmation } from "@/lib/email";
 import { checkRateLimit, checkEmailRateLimit } from "@/lib/rate-limit";
 import {
@@ -26,32 +26,6 @@ import {
   markBlobAttached,
 } from "@/lib/blob-helpers";
 import { generateApprovalToken } from "@/lib/approval";
-
-// ─── Sanitization Config ─────────────────
-
-const sanitizeConfig: sanitizeHtml.IOptions = {
-  allowedTags: [
-    "p", "h2", "h3", "strong", "em", "a", "ul", "ol", "li",
-    "blockquote", "code", "pre", "img", "iframe", "br", "div",
-  ],
-  allowedAttributes: {
-    img: ["src", "alt", "class"],
-    iframe: [
-      "src", "frameborder", "allowfullscreen", "allow", "width", "height",
-    ],
-    div: ["data-video-embed", "class"],
-    a: ["href", "target", "rel", "class"],
-    "*": ["dir"],
-  },
-  allowedIframeHostnames: [
-    "www.youtube.com",
-    "youtube.com",
-    "player.vimeo.com",
-  ],
-  allowedSchemesByTag: {
-    img: ["https"],
-  },
-};
 
 // ─── Strict Email Validation ─────────────
 
@@ -177,9 +151,9 @@ export async function POST(request: Request) {
     console.log(`[notes/submit] ✓ Validation passed`);
 
     // ─── 5. Sanitize HTML ───────────────────
-    const sanitizedContent = sanitizeHtml(contentHtml, sanitizeConfig);
+    const sanitizedContent = sanitizeNoteHtml(contentHtml);
     const sanitizedTranslation = translationHtml
-      ? sanitizeHtml(translationHtml, sanitizeConfig)
+      ? sanitizeNoteHtml(translationHtml)
       : null;
     console.log(
       `[notes/submit] ✓ Sanitized — content: ${sanitizedContent.length} chars`
