@@ -54,6 +54,8 @@ function stripHtml(html: string): string {
         return `Video: ${url}\n`;
       })
     .replace(/<img[^>]*src="data:[^"]*"[^>]*\/?>/gi, "[Image]\n")
+    .replace(/<img[^>]*src="(https:\/\/[^"]*public\.blob\.vercel-storage\.com[^"]*)"[^>]*\/?>/gi,
+      (_m, url: string) => `[Image: ${url}]\n`)
     .replace(/<img[^>]*>/gi, "[Image]\n")
     .replace(/<[^>]+>/g, "")
     .replace(/&amp;/g, "&")
@@ -106,6 +108,11 @@ export default function NoteSubmitForm({
   const [receipt, setReceipt] = useState<SubmissionReceipt | null>(null);
   const [showTranslation, setShowTranslation] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  // Track active image uploads from both editors
+  const [contentUploading, setContentUploading] = useState(0);
+  const [translationUploading, setTranslationUploading] = useState(0);
+  const totalUploading = contentUploading + translationUploading;
 
   // ─── Build plain-text for download ────────
 
@@ -566,6 +573,7 @@ export default function NoteSubmitForm({
           <NoteEditor
             content=""
             onChange={setContentHtml}
+            onUploadStateChange={setContentUploading}
             placeholder={
               contentLang === "ar"
                 ? "أكتب الملاحظة هنا... يمكنك إضافة صور وفيديوهات"
@@ -603,6 +611,7 @@ export default function NoteSubmitForm({
                   <NoteEditor
                     content=""
                     onChange={setTranslationHtml}
+                    onUploadStateChange={setTranslationUploading}
                     placeholder={
                       contentLang === "en"
                         ? "أكتب الترجمة العربية هنا..."
@@ -634,13 +643,18 @@ export default function NoteSubmitForm({
           </button>
           <button
             onClick={handleSubmit}
-            disabled={submitting || !contentHtml.trim()}
+            disabled={submitting || !contentHtml.trim() || totalUploading > 0}
             className="flex items-center gap-2 px-6 py-2.5 rounded-lg bg-accent text-white text-sm font-medium hover:bg-accent-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {submitting ? (
               <>
                 <Loader2 size={16} className="animate-spin" />
                 Submitting...
+              </>
+            ) : totalUploading > 0 ? (
+              <>
+                <Loader2 size={16} className="animate-spin" />
+                Uploading {totalUploading} image{totalUploading > 1 ? "s" : ""}…
               </>
             ) : (
               <>

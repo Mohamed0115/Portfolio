@@ -1,89 +1,68 @@
 // ═══════════════════════════════════════════
-// Basic In-Memory Rate Limiter
+// Redis Rate Limiter  (Phase 2 — persistent)
 // ═══════════════════════════════════════════
-//
-// Provides basic anti-abuse protection within a single serverless
-// instance. State resets on cold starts — for persistent rate
-// limiting use Upstash Redis (Phase 2).
 
-interface Entry {
-  timestamps: number[];
-}
+import { Ratelimit } from "@upstash/ratelimit";
+import { redis } from "./redis";
 
-// ─── Per-IP rate limit (submissions) ─────
+// Per-IP: 5 submissions per 15 minutes
+const ipLimiter = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(5, "15 m"),
+  prefix: "rl:ip",
+});
 
-const ipStore = new Map<string, Entry>();
-const IP_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const IP_MAX_REQUESTS = 5;
+// Per-email: 2 confirmation sends per hour
+const emailLimiter = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(2, "1 h"),
+  prefix: "rl:email",
+});
 
-export function checkRateLimit(ip: string): {
+// Per-IP: 10 blob uploads per 15 minutes
+const uploadLimiter = new Ratelimit({
+  redis,
+  limiter: Ratelimit.slidingWindow(10, "15 m"),
+  prefix: "rl:upload",
+});
+
+export async function checkRateLimit(
+  ip: string
+): Promise<{
   allowed: boolean;
   remaining: number;
   retryAfterSeconds?: number;
-} {
-  const now = Date.now();
-  const entry = ipStore.get(ip);
-  const timestamps = (entry?.timestamps || []).filter(
-    (t) => now - t < IP_WINDOW_MS
-  );
-
-  if (timestamps.length >= IP_MAX_REQUESTS) {
-    const retryAfterMs = IP_WINDOW_MS - (now - timestamps[0]);
-    return {
-      allowed: false,
-      remaining: 0,
-      retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
-    };
-  }
-
-  timestamps.push(now);
-  ipStore.set(ip, { timestamps });
-  cleanup(ipStore, IP_WINDOW_MS);
-
-  return { allowed: true, remaining: IP_MAX_REQUESTS - timestamps.length };
+}> {
+  const r = await ipLimiter.limit(ip);
+  return {
+    allowed: r.success,
+    remaining: r.remaining,
+    retryAfterSeconds: r.success
+      ? undefined
+      : Math.ceil((r.reset - Date.now()) / 1000),
+  };
 }
 
-// ─── Per-email rate limit (confirmations) ─
-
-const emailStore = new Map<string, Entry>();
-const EMAIL_WINDOW_MS = 60 * 60 * 1000; // 1 hour
-const EMAIL_MAX_SENDS = 2;
-
-export function checkEmailRateLimit(email: string): {
-  allowed: boolean;
-  retryAfterSeconds?: number;
-} {
-  const now = Date.now();
-  const key = email.toLowerCase().trim();
-  const entry = emailStore.get(key);
-  const timestamps = (entry?.timestamps || []).filter(
-    (t) => now - t < EMAIL_WINDOW_MS
-  );
-
-  if (timestamps.length >= EMAIL_MAX_SENDS) {
-    const retryAfterMs = EMAIL_WINDOW_MS - (now - timestamps[0]);
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
-    };
-  }
-
-  timestamps.push(now);
-  emailStore.set(key, { timestamps });
-  cleanup(emailStore, EMAIL_WINDOW_MS);
-
-  return { allowed: true };
+export async function checkEmailRateLimit(
+  email: string
+): Promise<{ allowed: boolean; retryAfterSeconds?: number }> {
+  const r = await emailLimiter.limit(email.toLowerCase().trim());
+  return {
+    allowed: r.success,
+    retryAfterSeconds: r.success
+      ? undefined
+      : Math.ceil((r.reset - Date.now()) / 1000),
+  };
 }
 
-// ─── Shared cleanup ─────────────────────
-
-function cleanup(store: Map<string, Entry>, windowMs: number) {
-  if (store.size > 500) {
-    const now = Date.now();
-    for (const [key, val] of store.entries()) {
-      const fresh = val.timestamps.filter((t) => now - t < windowMs);
-      if (fresh.length === 0) store.delete(key);
-      else store.set(key, { timestamps: fresh });
-    }
-  }
+export async function checkUploadRateLimit(
+  ip: string
+): Promise<{ allowed: boolean; retryAfterSeconds?: number }> {
+  const r = await uploadLimiter.limit(ip);
+  return {
+    allowed: r.success,
+    retryAfterSeconds: r.success
+      ? undefined
+      : Math.ceil((r.reset - Date.now()) / 1000),
+  };
 }

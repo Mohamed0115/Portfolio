@@ -6,7 +6,8 @@ import Image from "@tiptap/extension-image";
 import Placeholder from "@tiptap/extension-placeholder";
 import Link from "@tiptap/extension-link";
 import { VideoEmbed, getVideoEmbedUrl } from "@/lib/tiptap-video-embed";
-import { useRef, useCallback } from "react";
+import { useRef, useState, useCallback, useEffect } from "react";
+import { upload } from "@vercel/blob/client";
 import {
   Bold,
   Italic,
@@ -18,6 +19,9 @@ import {
   ImagePlus,
   Video,
   Code,
+  Loader2,
+  RefreshCw,
+  Trash2,
 } from "lucide-react";
 
 // ─── Constants ─────────────────────────────
@@ -30,8 +34,17 @@ const ALLOWED_MIME = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 interface NoteEditorProps {
   content: string;
   onChange: (html: string) => void;
+  onUploadStateChange?: (count: number) => void;
   placeholder?: string;
   dir?: "ltr" | "rtl";
+}
+
+interface PendingUpload {
+  id: string;
+  previewUrl: string;
+  file: File;
+  status: "uploading" | "failed";
+  error?: string;
 }
 
 // ─── Toolbar Button ────────────────────────
@@ -40,11 +53,13 @@ function ToolbarBtn({
   onClick,
   active = false,
   title,
+  disabled = false,
   children,
 }: {
   onClick: () => void;
   active?: boolean;
   title: string;
+  disabled?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -52,8 +67,11 @@ function ToolbarBtn({
       type="button"
       onClick={onClick}
       title={title}
+      disabled={disabled}
       className={`p-1.5 rounded-md transition-colors ${
-        active
+        disabled
+          ? "opacity-40 cursor-not-allowed"
+          : active
           ? "text-accent bg-accent-subtle"
           : "text-text-muted hover:text-text-primary hover:bg-bg-primary"
       }`}
@@ -63,26 +81,105 @@ function ToolbarBtn({
   );
 }
 
-// ─── Helper: read file as base64 data URL ──
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
 // ─── Main Component ────────────────────────
 
 export default function NoteEditor({
   content,
   onChange,
+  onUploadStateChange,
   placeholder = "Write your note here...",
   dir = "ltr",
 }: NoteEditorProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [pendingUploads, setPendingUploads] = useState<
+    Map<string, PendingUpload>
+  >(new Map());
+  const pendingUploadsRef = useRef(pendingUploads);
+
+  // Keep ref in sync for use inside callbacks
+  useEffect(() => {
+    pendingUploadsRef.current = pendingUploads;
+  }, [pendingUploads]);
+
+  // Notify parent of active upload count
+  const activeCount = Array.from(pendingUploads.values()).filter(
+    (u) => u.status === "uploading"
+  ).length;
+
+  useEffect(() => {
+    onUploadStateChange?.(activeCount);
+  }, [activeCount, onUploadStateChange]);
+
+  // ─── Upload a file to Vercel Blob (non-blocking) ────
+
+  const startUpload = useCallback(
+    (
+      file: File,
+      insertIntoEditor: (previewUrl: string, blobUrl: string) => void,
+      insertPreview: (previewUrl: string) => void
+    ) => {
+      // Client-side validation
+      if (!ALLOWED_MIME.includes(file.type)) {
+        alert("Only image files (JPEG, PNG, GIF, WebP) are allowed.");
+        return;
+      }
+      if (file.size > MAX_IMAGE_SIZE) {
+        const sizeMB = (file.size / 1024 / 1024).toFixed(1);
+        alert(`This image is ${sizeMB} MB; the limit is 5 MB.`);
+        return;
+      }
+
+      // Create a local preview immediately
+      const previewUrl = URL.createObjectURL(file);
+      const uploadId = crypto.randomUUID();
+
+      // Track this upload
+      setPendingUploads((prev) => {
+        const next = new Map(prev);
+        next.set(uploadId, {
+          id: uploadId,
+          previewUrl,
+          file,
+          status: "uploading",
+        });
+        return next;
+      });
+
+      // Insert preview into editor right away
+      insertPreview(previewUrl);
+
+      // Upload in background
+      upload(file.name, file, {
+        access: "public",
+        handleUploadUrl: "/api/notes/upload",
+      })
+        .then((blob) => {
+          // Swap preview → blob URL in editor
+          insertIntoEditor(previewUrl, blob.url);
+          // Remove from pending
+          setPendingUploads((prev) => {
+            const next = new Map(prev);
+            next.delete(uploadId);
+            return next;
+          });
+          URL.revokeObjectURL(previewUrl);
+        })
+        .catch((err) => {
+          console.error("[NoteEditor] Upload failed:", err);
+          const msg =
+            err instanceof Error ? err.message : "Upload failed";
+          setPendingUploads((prev) => {
+            const next = new Map(prev);
+            const entry = next.get(uploadId);
+            if (entry) {
+              next.set(uploadId, { ...entry, status: "failed", error: msg });
+            }
+            return next;
+          });
+        });
+    },
+    []
+  );
 
   const editor = useEditor({
     extensions: [
@@ -90,7 +187,7 @@ export default function NoteEditor({
         heading: { levels: [2, 3] },
       }),
       Image.configure({
-        allowBase64: true,
+        allowBase64: false,
         inline: false,
       }),
       VideoEmbed,
@@ -118,18 +215,35 @@ export default function NoteEditor({
             if (ALLOWED_MIME.includes(item.type)) {
               const file = item.getAsFile();
               if (!file) continue;
-              if (file.size > MAX_IMAGE_SIZE) {
-                alert("Image must be under 5 MB.");
-                return true;
-              }
               event.preventDefault();
-              readFileAsDataUrl(file).then((dataUrl) => {
-                view.dispatch(
-                  view.state.tr.replaceSelectionWith(
-                    view.state.schema.nodes.image.create({ src: dataUrl })
-                  )
-                );
-              });
+
+              const insertPos = view.state.selection.from;
+              startUpload(
+                file,
+                (previewUrl, blobUrl) => {
+                  // Swap preview → blob in editor HTML
+                  const { state } = view;
+                  const { doc, tr } = state;
+                  doc.descendants((node, pos) => {
+                    if (
+                      node.type.name === "image" &&
+                      node.attrs.src === previewUrl
+                    ) {
+                      tr.setNodeMarkup(pos, undefined, {
+                        ...node.attrs,
+                        src: blobUrl,
+                      });
+                    }
+                  });
+                  view.dispatch(tr);
+                },
+                (previewUrl) => {
+                  const node = view.state.schema.nodes.image.create({
+                    src: previewUrl,
+                  });
+                  view.dispatch(view.state.tr.insert(insertPos, node));
+                }
+              );
               return true;
             }
           }
@@ -151,25 +265,39 @@ export default function NoteEditor({
 
         const file = files[0];
         if (!ALLOWED_MIME.includes(file.type)) return false;
-        if (file.size > MAX_IMAGE_SIZE) {
-          alert("Image must be under 5 MB.");
-          return true;
-        }
 
         event.preventDefault();
         const coords = view.posAtCoords({
           left: event.clientX,
           top: event.clientY,
         });
+        const dropPos = coords?.pos ?? view.state.selection.from;
 
-        readFileAsDataUrl(file).then((dataUrl) => {
-          const node = view.state.schema.nodes.image.create({ src: dataUrl });
-          if (coords) {
-            view.dispatch(view.state.tr.insert(coords.pos, node));
-          } else {
-            view.dispatch(view.state.tr.replaceSelectionWith(node));
+        startUpload(
+          file,
+          (previewUrl, blobUrl) => {
+            const { state } = view;
+            const { doc, tr } = state;
+            doc.descendants((node, pos) => {
+              if (
+                node.type.name === "image" &&
+                node.attrs.src === previewUrl
+              ) {
+                tr.setNodeMarkup(pos, undefined, {
+                  ...node.attrs,
+                  src: blobUrl,
+                });
+              }
+            });
+            view.dispatch(tr);
+          },
+          (previewUrl) => {
+            const node = view.state.schema.nodes.image.create({
+              src: previewUrl,
+            });
+            view.dispatch(view.state.tr.insert(dropPos, node));
           }
-        });
+        );
 
         return true;
       },
@@ -178,6 +306,99 @@ export default function NoteEditor({
       onChange(e.getHTML());
     },
   });
+
+  // ─── Retry a failed upload ─────────────
+
+  const retryUpload = useCallback(
+    (uploadId: string) => {
+      if (!editor) return;
+      const entry = pendingUploadsRef.current.get(uploadId);
+      if (!entry) return;
+
+      // Set back to uploading
+      setPendingUploads((prev) => {
+        const next = new Map(prev);
+        next.set(uploadId, { ...entry, status: "uploading", error: undefined });
+        return next;
+      });
+
+      upload(entry.file.name, entry.file, {
+        access: "public",
+        handleUploadUrl: "/api/notes/upload",
+      })
+        .then((blob) => {
+          // Swap preview → blob URL in editor
+          if (editor) {
+            const { state } = editor.view;
+            const { doc, tr } = state;
+            doc.descendants((node, pos) => {
+              if (
+                node.type.name === "image" &&
+                node.attrs.src === entry.previewUrl
+              ) {
+                tr.setNodeMarkup(pos, undefined, {
+                  ...node.attrs,
+                  src: blob.url,
+                });
+              }
+            });
+            editor.view.dispatch(tr);
+          }
+          setPendingUploads((prev) => {
+            const next = new Map(prev);
+            next.delete(uploadId);
+            return next;
+          });
+          URL.revokeObjectURL(entry.previewUrl);
+        })
+        .catch((err) => {
+          const msg =
+            err instanceof Error ? err.message : "Upload failed";
+          setPendingUploads((prev) => {
+            const next = new Map(prev);
+            next.set(uploadId, { ...entry, status: "failed", error: msg });
+            return next;
+          });
+        });
+    },
+    [editor]
+  );
+
+  // ─── Remove a failed upload ────────────
+
+  const removeUpload = useCallback(
+    (uploadId: string) => {
+      if (!editor) return;
+      const entry = pendingUploadsRef.current.get(uploadId);
+      if (!entry) return;
+
+      // Remove the preview image from the editor
+      const { state } = editor.view;
+      const { doc, tr } = state;
+      let deleted = false;
+      doc.descendants((node, pos) => {
+        if (
+          !deleted &&
+          node.type.name === "image" &&
+          node.attrs.src === entry.previewUrl
+        ) {
+          tr.delete(pos, pos + node.nodeSize);
+          deleted = true;
+        }
+      });
+      if (deleted) {
+        editor.view.dispatch(tr);
+      }
+
+      setPendingUploads((prev) => {
+        const next = new Map(prev);
+        next.delete(uploadId);
+        return next;
+      });
+      URL.revokeObjectURL(entry.previewUrl);
+    },
+    [editor]
+  );
 
   // ─── Toolbar Actions ───────────────────
 
@@ -190,23 +411,34 @@ export default function NoteEditor({
       const file = e.target.files?.[0];
       if (!file || !editor) return;
 
-      if (!ALLOWED_MIME.includes(file.type)) {
-        alert("Only image files (JPEG, PNG, GIF, WebP) are allowed.");
-        return;
-      }
-      if (file.size > MAX_IMAGE_SIZE) {
-        alert("Image must be under 5 MB.");
-        return;
-      }
-
-      readFileAsDataUrl(file).then((dataUrl) => {
-        editor.chain().focus().setImage({ src: dataUrl }).run();
-      });
+      startUpload(
+        file,
+        (previewUrl, blobUrl) => {
+          // Swap preview → blob URL
+          const { state } = editor.view;
+          const { doc, tr } = state;
+          doc.descendants((node, pos) => {
+            if (
+              node.type.name === "image" &&
+              node.attrs.src === previewUrl
+            ) {
+              tr.setNodeMarkup(pos, undefined, {
+                ...node.attrs,
+                src: blobUrl,
+              });
+            }
+          });
+          editor.view.dispatch(tr);
+        },
+        (previewUrl) => {
+          editor.chain().focus().setImage({ src: previewUrl }).run();
+        }
+      );
 
       // Reset so the same file can be re-selected
       e.target.value = "";
     },
-    [editor]
+    [editor, startUpload]
   );
 
   const handleVideoInsert = useCallback(() => {
@@ -242,8 +474,12 @@ export default function NoteEditor({
 
   if (!editor) return null;
 
+  const failedUploads = Array.from(pendingUploads.values()).filter(
+    (u) => u.status === "failed"
+  );
+
   return (
-    <div className="rounded-xl border border-border bg-bg-primary overflow-hidden">
+    <div className="rounded-xl border border-border bg-bg-primary overflow-hidden relative">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-0.5 px-3 py-2 border-b border-border bg-bg-secondary/50">
         <ToolbarBtn
@@ -318,10 +554,54 @@ export default function NoteEditor({
         <ToolbarBtn onClick={handleVideoInsert} title="Insert Video">
           <Video size={16} />
         </ToolbarBtn>
+
+        {/* Upload status indicator (non-blocking) */}
+        {activeCount > 0 && (
+          <div className="flex items-center gap-1.5 ml-2 text-xs text-accent">
+            <Loader2 size={12} className="animate-spin" />
+            <span>
+              Uploading {activeCount} image{activeCount > 1 ? "s" : ""}…
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Editor */}
       <EditorContent editor={editor} />
+
+      {/* Failed upload error banners */}
+      {failedUploads.length > 0 && (
+        <div className="border-t border-border px-3 py-2 space-y-1.5">
+          {failedUploads.map((u) => (
+            <div
+              key={u.id}
+              className="flex items-center gap-2 px-3 py-2 rounded-lg bg-red-500/10 text-red-400 text-xs"
+            >
+              <span className="flex-1 truncate">
+                Upload failed: {u.error || "Unknown error"}
+              </span>
+              <button
+                type="button"
+                onClick={() => retryUpload(u.id)}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-red-500/20 hover:bg-red-500/30 transition-colors text-red-300"
+                title="Retry upload"
+              >
+                <RefreshCw size={12} />
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => removeUpload(u.id)}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-red-500/20 hover:bg-red-500/30 transition-colors text-red-300"
+                title="Remove image"
+              >
+                <Trash2 size={12} />
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Hidden file input for image upload */}
       <input
@@ -331,7 +611,16 @@ export default function NoteEditor({
         onChange={onFileChange}
         className="hidden"
       />
+
+      {/* CSS for dimming images that are still uploading (blob: URLs) */}
+      <style jsx global>{`
+        .tiptap img[src^="blob:"] {
+          opacity: 0.5;
+          outline: 2px dashed var(--accent-primary, #3b82f6);
+          outline-offset: 2px;
+          transition: opacity 0.3s;
+        }
+      `}</style>
     </div>
   );
 }
-

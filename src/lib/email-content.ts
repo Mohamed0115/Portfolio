@@ -1,11 +1,8 @@
 // ═══════════════════════════════════════════
-// Email Content Processing
+// Email Content Processing  (Phase 2)
 // ═══════════════════════════════════════════
 
-// ─── Limits ──────────────────────────────
-
-const MAX_IMAGE_DECODED_BYTES = 1_000_000; // 1 MB per image
-const MAX_TOTAL_ATTACHMENT_BYTES = 8_000_000; // 8 MB total
+import { isOwnBlobUrl } from "./blob-helpers";
 
 // ─── Types ───────────────────────────────
 
@@ -18,80 +15,37 @@ export interface CidAttachment {
 
 // ─── Helpers ─────────────────────────────
 
-function parseDataUri(
-  dataUri: string
-): { mime: string; base64: string } | null {
-  const match = dataUri.match(/^data:(image\/[a-z+]+);base64,(.+)$/i);
-  if (!match) return null;
-  return { mime: match[1], base64: match[2] };
-}
-
-function mimeToExt(mime: string): string {
-  const map: Record<string, string> = {
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/gif": "gif",
-    "image/webp": "webp",
-  };
-  return map[mime] || "bin";
-}
-
 function embedToWatchUrl(embedUrl: string): string {
   const ytMatch = embedUrl.match(/youtube\.com\/embed\/([^?&#]+)/);
   if (ytMatch) return `https://www.youtube.com/watch?v=${ytMatch[1]}`;
-
   const vimeoMatch = embedUrl.match(/player\.vimeo\.com\/video\/(\d+)/);
   if (vimeoMatch) return `https://vimeo.com/${vimeoMatch[1]}`;
-
   return embedUrl;
 }
 
-// ─── Owner: full content with CID images ─
+// ─── Owner: process content for email ────
 
 export function processContentForOwner(html: string): {
   processedHtml: string;
   attachments: CidAttachment[];
 } {
-  const attachments: CidAttachment[] = [];
-  let totalBytes = 0;
-  let imgIdx = 0;
+  // Phase 2: images are Blob URLs, not base64
+  // Allow our own Blob URLs; block external images
+  let out = html;
 
-  let out = html.replace(
-    /<img\s+[^>]*src="(data:[^"]+)"[^>]*\/?>/gi,
-    (_match, dataUri: string) => {
-      const parsed = parseDataUri(dataUri);
-      if (!parsed)
-        return '<p style="color:#999;">[Image: unrecognised format]</p>';
-
-      const buf = Buffer.from(parsed.base64, "base64");
-
-      if (buf.length > MAX_IMAGE_DECODED_BYTES) {
-        const mb = (buf.length / 1_000_000).toFixed(1);
-        return `<p style="color:#e67e22;font-style:italic;">[Image omitted: ${mb}\u00a0MB — too large for email]</p>`;
+  // Keep our own Blob URL images as-is (they're first-party, safe in email)
+  // Block external images that aren't from our blob store
+  out = out.replace(
+    /<img\s+[^>]*src="(https?:\/\/[^"]*)"[^>]*\/?>/gi,
+    (_match, url: string) => {
+      if (isOwnBlobUrl(url)) {
+        return `<img src="${url}" style="max-width:100%;height:auto;border-radius:8px;margin:8px 0;" />`;
       }
-      if (totalBytes + buf.length > MAX_TOTAL_ATTACHMENT_BYTES) {
-        return '<p style="color:#e67e22;font-style:italic;">[Image omitted: total attachment limit reached]</p>';
-      }
-
-      imgIdx++;
-      const cid = `noteimg${imgIdx}`;
-      attachments.push({
-        filename: `image${imgIdx}.${mimeToExt(parsed.mime)}`,
-        content: buf,
-        cid,
-        contentType: parsed.mime,
-      });
-      totalBytes += buf.length;
-
-      return `<img src="cid:${cid}" style="max-width:100%;height:auto;border-radius:8px;margin:8px 0;" />`;
+      return '<p style="color:#999;font-style:italic;">[Remote image not shown in email]</p>';
     }
   );
 
-  out = out.replace(
-    /<img\s+[^>]*src="https?:\/\/[^"]*"[^>]*\/?>/gi,
-    '<p style="color:#999;font-style:italic;">[Remote image not shown in email]</p>'
-  );
-
+  // Convert video embeds to clickable links
   out = out.replace(
     /<div[^>]*data-video-embed[^>]*>[\s\S]*?<iframe[^>]*src="([^"]*)"[^>]*>[\s\S]*?<\/iframe>[\s\S]*?<\/div>/gi,
     (_m, embedUrl: string) => {
@@ -104,7 +58,8 @@ export function processContentForOwner(html: string): {
     }
   );
 
-  return { processedHtml: out, attachments };
+  // No CID attachments needed for Blob URLs
+  return { processedHtml: out, attachments: [] };
 }
 
 // ─── Plain-text fallback from HTML ───────
@@ -160,6 +115,8 @@ export function buildOwnerHtml(opts: {
   translationNote: string;
   contentHtml: string;
   translationHtml: string | null;
+  approveUrl?: string;
+  rejectUrl?: string;
 }): string {
   const langLabel = opts.contentLanguage === "en" ? "English" : "Arabic";
   const translationLabel =
@@ -200,7 +157,27 @@ export function buildOwnerHtml(opts: {
         ${metaRow("🌍 Language", langLabel)}
         ${metaRow("🔄 Translation", translationLabel)}
       </table>
-    </td></tr>
+    </td></tr>`;
+
+  // Approve / Reject buttons
+  if (opts.approveUrl && opts.rejectUrl) {
+    body += `
+    <tr><td style="padding:0 32px 16px;">
+      <table cellpadding="0" cellspacing="0" style="width:100%;">
+        <tr>
+          <td style="padding:8px 8px 8px 0;">
+            <a href="${opts.approveUrl}" style="display:inline-block;background:#22c55e;color:white;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px;">✅ Approve</a>
+          </td>
+          <td style="padding:8px 0 8px 8px;">
+            <a href="${opts.rejectUrl}" style="display:inline-block;background:#ef4444;color:white;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px;">❌ Reject</a>
+          </td>
+        </tr>
+      </table>
+      <p style="margin:4px 0 0;font-size:11px;color:#999;">Links open a confirmation page — email scanners won't auto-trigger.</p>
+    </td></tr>`;
+  }
+
+  body += `
     <tr><td style="padding:0 32px;"><hr style="border:none;border-top:1px solid #e2e5e9;"></td></tr>
     <tr><td style="padding:16px 32px 8px;">
       <h2 style="margin:0 0 12px;font-size:16px;color:#1e293b;">Note Content</h2>

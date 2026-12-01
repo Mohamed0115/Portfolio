@@ -117,3 +117,69 @@ export async function sendSubmitterConfirmation(opts: {
 
   return info.messageId;
 }
+
+/**
+ * Send approval/rejection notification to the author.
+ * Short fixed email — no user-written content.
+ */
+export async function sendApprovalNotification(opts: {
+  to: string;
+  noteId: string;
+  lectureId: string;
+  action: "approved" | "rejected";
+  siteUrl: string;
+}): Promise<string> {
+  const transporter = createTransporter();
+
+  const isApproved = opts.action === "approved";
+  const subject = isApproved
+    ? `Your note has been published!`
+    : `Update on your note submission`;
+
+  const noteUrl = `${opts.siteUrl}/lectures/${opts.lectureId}/notes`;
+
+  const textBody = isApproved
+    ? [
+        `Your note (${opts.noteId}) has been approved and is now published.`,
+        ``,
+        `View it here: ${noteUrl}`,
+      ].join("\n")
+    : [
+        `Your note (${opts.noteId}) was reviewed and was not published.`,
+        ``,
+        `If you have questions, reply to this email.`,
+      ].join("\n");
+
+  const htmlBody = `<!DOCTYPE html><html><head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;background:#f4f5f7;font-family:Arial,Helvetica,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f5f7;padding:24px 0;">
+<tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e2e5e9;">
+  <tr><td style="background:#1e293b;padding:24px 32px;">
+    <h1 style="margin:0;color:#ffffff;font-size:20px;">${isApproved ? "✅ Note Published" : "Note Update"}</h1>
+  </td></tr>
+  <tr><td style="padding:24px 32px;">
+    <p style="margin:0 0 12px;font-size:14px;color:#333;">
+      ${isApproved
+        ? "Your note has been approved and is now live!"
+        : "Your note was reviewed and was not published at this time."}
+    </p>
+    <p style="margin:0;font-size:13px;color:#888;">Submission ID: <code style="background:#f0f0f0;padding:2px 6px;border-radius:4px;">${opts.noteId}</code></p>
+    ${isApproved ? `<p style="margin:16px 0 0;"><a href="${noteUrl}" style="display:inline-block;background:#3b82f6;color:white;padding:10px 24px;border-radius:8px;text-decoration:none;font-size:14px;">View your note</a></p>` : ""}
+  </td></tr>
+  <tr><td style="background:#f8f9fa;padding:16px 32px;border-top:1px solid #e2e5e9;">
+    <p style="margin:0;font-size:12px;color:#888;">If you have questions, reply to this email.</p>
+  </td></tr>
+</table>
+</td></tr></table></body></html>`;
+
+  const info = await transporter.sendMail({
+    from: `"Mohamed Ali Hamed" <${process.env.GMAIL_USER}>`,
+    to: opts.to,
+    subject,
+    text: textBody,
+    html: htmlBody,
+  });
+
+  return info.messageId;
+}

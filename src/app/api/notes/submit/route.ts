@@ -1,13 +1,12 @@
 // ═══════════════════════════════════════════
-// Notes Submission API Route
+// Notes Submission API Route  (Phase 2)
 // ═══════════════════════════════════════════
 //
-// Phase 1: Nodemailer over Gmail SMTP
-// - Email is OPTIONAL for the submitter
-// - Owner: HTML email with full note, CID-attached images, video links
-// - Submitter (if email given): short fixed confirmation (no user content)
-// - Honeypot, per-IP + per-email rate limiting, strict validation
-// - No silent failures
+// - Stores note in Upstash Redis (status: pending)
+// - Images are Blob URLs (no base64)
+// - Owner email with approve/reject links
+// - Submitter gets short fixed confirmation
+// - Honeypot, Redis rate limiting, strict validation
 
 import { lectures } from "@/data/lectures";
 import sanitizeHtml from "sanitize-html";
@@ -18,6 +17,15 @@ import {
   buildOwnerHtml,
   htmlToPlainText,
 } from "@/lib/email-content";
+import { saveNote } from "@/lib/notes-store";
+import {
+  isOwnBlobUrl,
+  extractImageUrls,
+  validateImageMagicBytes,
+  deleteBlobUrls,
+  markBlobAttached,
+} from "@/lib/blob-helpers";
+import { generateApprovalToken } from "@/lib/approval";
 
 // ─── Sanitization Config ─────────────────
 
@@ -41,7 +49,7 @@ const sanitizeConfig: sanitizeHtml.IOptions = {
     "player.vimeo.com",
   ],
   allowedSchemesByTag: {
-    img: ["data", "http", "https"],
+    img: ["https"],
   },
 };
 
@@ -49,20 +57,15 @@ const sanitizeConfig: sanitizeHtml.IOptions = {
 
 function isValidEmail(email: string): boolean {
   if (!email || email.length > 254) return false;
-
   const re =
     /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
   if (!re.test(email)) return false;
-
   const domain = email.split("@")[1];
   if (!domain) return false;
-
   const tld = domain.split(".").pop();
   if (!tld || tld.length < 2 || tld.length > 63) return false;
-
   const local = email.split("@")[0];
   if (local.length < 1 || local.length > 64) return false;
-
   return true;
 }
 
@@ -89,7 +92,7 @@ export async function POST(request: Request) {
 
     console.log(`[notes/submit] ── New submission from IP: ${maskedIp}`);
 
-    const rateCheck = checkRateLimit(ip);
+    const rateCheck = await checkRateLimit(ip);
     if (!rateCheck.allowed) {
       const retryMin = Math.ceil((rateCheck.retryAfterSeconds || 900) / 60);
       console.warn(
@@ -115,13 +118,11 @@ export async function POST(request: Request) {
     // ─── 3. Honeypot check ──────────────────
     if (body._honeypot) {
       console.warn(`[notes/submit] ✗ Honeypot triggered from ${maskedIp}`);
-      // Return fake success so bots think it worked
       return Response.json({
         success: true,
         submissionId: "NOTE-fake-0000",
         timestamp: new Date().toISOString(),
-        message:
-          "Your note has been submitted successfully! It will be reviewed before publishing.",
+        message: "Your note has been submitted successfully!",
       });
     }
 
@@ -144,7 +145,6 @@ export async function POST(request: Request) {
 
     if (!lectureId) errors.push("Lecture ID is required.");
 
-    // Name: required, but fall back to "Anonymous" if truly empty
     const authorName =
       typeof rawAuthorName === "string" && rawAuthorName.trim().length > 0
         ? rawAuthorName.trim()
@@ -152,7 +152,6 @@ export async function POST(request: Request) {
     if (typeof rawAuthorName === "string" && rawAuthorName.length > 100)
       errors.push("Author name is too long.");
 
-    // Email: OPTIONAL — validate only if provided
     const authorEmail =
       typeof rawAuthorEmail === "string" && rawAuthorEmail.trim().length > 0
         ? rawAuthorEmail.trim()
@@ -186,16 +185,78 @@ export async function POST(request: Request) {
       `[notes/submit] ✓ Sanitized — content: ${sanitizedContent.length} chars`
     );
 
-    // ─── 6. Generate IDs ────────────────────
+    // ─── 6. Validate image URLs ─────────────
+    const contentImages = extractImageUrls(sanitizedContent);
+    const translationImages = sanitizedTranslation
+      ? extractImageUrls(sanitizedTranslation)
+      : [];
+    const allImageUrls = [...new Set([...contentImages, ...translationImages])];
+
+    // All images must be from our Blob store
+    for (const imgUrl of allImageUrls) {
+      if (!isOwnBlobUrl(imgUrl)) {
+        console.warn(`[notes/submit] ✗ Non-blob image rejected: ${imgUrl.slice(0, 60)}`);
+        return Response.json(
+          { success: false, errors: ["Images must be uploaded through the editor. External image URLs are not allowed."] },
+          { status: 400 }
+        );
+      }
+    }
+
+    // Validate magic bytes
+    for (const imgUrl of allImageUrls) {
+      const mime = await validateImageMagicBytes(imgUrl);
+      if (!mime) {
+        console.warn(`[notes/submit] ✗ Invalid magic bytes for: ${imgUrl.slice(0, 60)}`);
+        await deleteBlobUrls([imgUrl]);
+        return Response.json(
+          { success: false, errors: ["One or more images failed validation. Please re-upload."] },
+          { status: 400 }
+        );
+      }
+    }
+    console.log(`[notes/submit] ✓ ${allImageUrls.length} image(s) validated`);
+
+    // ─── 7. Generate IDs ────────────────────
     const submissionId = generateSubmissionId();
     const timestamp = new Date().toISOString();
     console.log(`[notes/submit] ✓ Generated ID: ${submissionId}`);
 
-    // ─── 7. Find lecture title ──────────────
+    // ─── 8. Store in Redis ──────────────────
+    await saveNote({
+      id: submissionId,
+      lectureId,
+      heading: heading || "",
+      contentHtml: sanitizedContent,
+      translationHtml: sanitizedTranslation,
+      authorName,
+      authorEmail,
+      authorLinkedin: authorLinkedin || null,
+      defaultAvatarIndex: defaultAvatarIndex ?? 0,
+      contentLanguage,
+      translationNote: translationNote || "none",
+      status: "pending",
+      createdAt: timestamp,
+      imageUrls: allImageUrls,
+    });
+
+    // Mark blobs as attached
+    for (const url of allImageUrls) {
+      await markBlobAttached(url);
+    }
+    console.log(`[notes/submit] ✓ Stored in Redis`);
+
+    // ─── 9. Find lecture title ──────────────
     const lecture = lectures.find((l) => l.id === lectureId);
     const lectureTitle = lecture?.title || lectureId;
 
-    // ─── 8. Process content for owner email ─
+    // ─── 10. Build owner email with approve/reject links ─
+    const siteUrl = process.env.SITE_URL || "https://engmohamedali.vercel.app";
+    const approveToken = generateApprovalToken(submissionId, "approve");
+    const rejectToken = generateApprovalToken(submissionId, "reject");
+    const approveUrl = `${siteUrl}/api/notes/approve?token=${encodeURIComponent(approveToken)}`;
+    const rejectUrl = `${siteUrl}/api/notes/approve?token=${encodeURIComponent(rejectToken)}`;
+
     const ownerContent = processContentForOwner(sanitizedContent);
     const ownerTranslation = sanitizedTranslation
       ? processContentForOwner(sanitizedTranslation)
@@ -205,11 +266,7 @@ export async function POST(request: Request) {
       ...ownerContent.attachments,
       ...(ownerTranslation?.attachments || []),
     ];
-    console.log(
-      `[notes/submit] ✓ Processed for owner — ${allAttachments.length} image attachment(s)`
-    );
 
-    // Build owner HTML email
     const ownerHtml = buildOwnerHtml({
       lectureTitle,
       submissionId,
@@ -218,15 +275,17 @@ export async function POST(request: Request) {
       authorName,
       authorEmail,
       authorLinkedin: authorLinkedin || null,
-      defaultAvatarIndex,
+      defaultAvatarIndex: defaultAvatarIndex ?? 0,
       contentLanguage,
-      translationNote,
+      translationNote: translationNote || "none",
       contentHtml: ownerContent.processedHtml,
       translationHtml: ownerTranslation?.processedHtml || null,
+      approveUrl,
+      rejectUrl,
     });
     const ownerPlainText = htmlToPlainText(ownerHtml);
 
-    // ─── 9. Send owner email (MUST succeed) ─
+    // ─── 11. Send owner email (MUST succeed) ─
     console.log(`[notes/submit] Sending owner notification...`);
     try {
       const ownerMsgId = await sendOwnerNotification({
@@ -235,37 +294,30 @@ export async function POST(request: Request) {
         html: ownerHtml,
         attachments: allAttachments,
       });
-      console.log(
-        `[notes/submit] ✓ Owner email sent — messageId: ${ownerMsgId}`
-      );
+      console.log(`[notes/submit] ✓ Owner email sent — messageId: ${ownerMsgId}`);
     } catch (err) {
       console.error(`[notes/submit] ✗ Owner email FAILED:`, err);
+      // Note is still saved in Redis; don't delete it
       return Response.json(
         {
           success: false,
           errors: [
-            "Could not send the notification email. Your note was NOT recorded. Please try again later.",
+            "Could not send the notification email. Your note was saved but the owner was not notified. Please try again later.",
           ],
         },
         { status: 502 }
       );
     }
 
-    // ─── 10. Send confirmation (only if email provided) ─
+    // ─── 12. Send confirmation (only if email provided) ─
     let confirmationSent = false;
     if (authorEmail) {
       const ownerEmail = process.env.OWNER_EMAIL || "the site owner";
-
-      // Per-email rate limit (max 2 per address per hour)
-      const emailRateCheck = checkEmailRateLimit(authorEmail);
+      const emailRateCheck = await checkEmailRateLimit(authorEmail);
       if (!emailRateCheck.allowed) {
-        console.warn(
-          `[notes/submit] ⚠ Email rate limit reached for submitter — skipping confirmation`
-        );
+        console.warn(`[notes/submit] ⚠ Email rate limit reached — skipping confirmation`);
       } else {
-        console.log(
-          `[notes/submit] Sending short confirmation to submitter...`
-        );
+        console.log(`[notes/submit] Sending short confirmation...`);
         try {
           const confirmMsgId = await sendSubmitterConfirmation({
             to: authorEmail,
@@ -275,23 +327,16 @@ export async function POST(request: Request) {
             ownerEmail,
           });
           confirmationSent = true;
-          console.log(
-            `[notes/submit] ✓ Confirmation sent — messageId: ${confirmMsgId}`
-          );
+          console.log(`[notes/submit] ✓ Confirmation sent — messageId: ${confirmMsgId}`);
         } catch (err) {
-          console.error(
-            `[notes/submit] ⚠ Confirmation to submitter FAILED (non-blocking):`,
-            err
-          );
+          console.error(`[notes/submit] ⚠ Confirmation FAILED (non-blocking):`, err);
         }
       }
     } else {
-      console.log(
-        `[notes/submit] ℹ No email provided — skipping confirmation`
-      );
+      console.log(`[notes/submit] ℹ No email — skipping confirmation`);
     }
 
-    // ─── 11. Done ───────────────────────────
+    // ─── 13. Done ───────────────────────────
     const elapsed = Date.now() - startTime;
     console.log(`[notes/submit] ✓ Complete in ${elapsed}ms`);
 
@@ -300,8 +345,7 @@ export async function POST(request: Request) {
       submissionId,
       timestamp,
       confirmationSent,
-      message:
-        "Your note has been submitted successfully! It will be reviewed before publishing.",
+      message: "Your note has been submitted successfully! It will be reviewed before publishing.",
     });
   } catch (err) {
     console.error(`[notes/submit] ✗ Unexpected error:`, err);
